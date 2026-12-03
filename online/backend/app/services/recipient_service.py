@@ -34,12 +34,42 @@ class RecipientService:
                 detail=f"Invalid X25519 public key (must be 32 raw bytes Base64-encoded): {str(e)}",
             )
 
+        clean_email = email.strip().lower()
+        clean_name = name.strip()
+
+        # Prevent owner from enrolling a mismatched public key for an already-registered recipient account
+        registered_user = db.query(User).filter(
+            User.email.ilike(clean_email),
+            User.role == "RECIPIENT",
+        ).first()
+        if registered_user and registered_user.public_key and registered_user.public_key != public_key:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Recipient key mismatch: this email already has a registered account public key. "
+                    "Use the recipient's registered account key so they can decrypt packages."
+                ),
+            )
+
+        # Handle duplicate recipient records for the same owner and email safely (upsert)
+        existing_rec = db.query(Recipient).filter(
+            Recipient.owner_id == owner.id,
+            Recipient.email.ilike(clean_email),
+        ).first()
+        if existing_rec:
+            existing_rec.name = clean_name
+            existing_rec.public_key = public_key
+            existing_rec.status = "ACTIVE"
+            db.commit()
+            db.refresh(existing_rec)
+            return existing_rec
+
         recipient_id = generate_recipient_id()
         rec = Recipient(
             id=recipient_id,
             owner_id=owner.id,
-            name=name,
-            email=email.strip().lower(),
+            name=clean_name,
+            email=clean_email,
             public_key=public_key,
             status="ACTIVE",
         )

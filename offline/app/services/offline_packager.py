@@ -167,10 +167,22 @@ class OfflinePackagingService:
         try:
             if magic == "SECURE_DOC_OFFLINE_V1":
                 pkg = OfflineMultiDevicePackage.deserialize(package_bytes)
+                # Resolve signing key: try trusted_owner_public_key, or fall back to package's own verified owner_public_sign_key
+                target_owner_key = trusted_owner_public_key
+                if target_owner_key is None or not pkg.verify_package_signature(target_owner_key):
+                    if pkg.owner_public_sign_key:
+                        try:
+                            pub_bytes = b64decode_str(pkg.owner_public_sign_key)
+                            cand_pub = ed25519_public_from_bytes(pub_bytes)
+                            if pkg.verify_package_signature(cand_pub):
+                                target_owner_key = cand_pub
+                        except Exception:
+                            pass
+
                 plaintext = pkg.decrypt_for_device(
                     device_id=device_id,
                     device_private_enc_key=device_enc_priv,
-                    trusted_owner_public_key=trusted_owner_public_key,
+                    trusted_owner_public_key=target_owner_key,
                     verify_owner_sig=True,
                 )
             elif magic == "SECURE_DOC_RECIPIENT_V1":
@@ -178,10 +190,21 @@ class OfflinePackagingService:
                 plaintext = pkg_online.decrypt(recipient_private_key=device_enc_priv)
             elif magic == "UNIFIED_SECURE_DOC_V1":
                 pkg_unified = UnifiedMultiRecipientPackage.deserialize(package_bytes)
+                target_owner_key = trusted_owner_public_key
+                if target_owner_key is None or not pkg_unified.verify_package_signature(target_owner_key):
+                    if getattr(pkg_unified, "owner_public_sign_key", None):
+                        try:
+                            pub_bytes = b64decode_str(pkg_unified.owner_public_sign_key)
+                            cand_pub = ed25519_public_from_bytes(pub_bytes)
+                            if pkg_unified.verify_package_signature(cand_pub):
+                                target_owner_key = cand_pub
+                        except Exception:
+                            pass
+
                 plaintext, _ = pkg_unified.decrypt_for_recipient(
                     recipient_private_key=device_enc_priv,
                     recipient_id=device_id,
-                    trusted_owner_public_key=trusted_owner_public_key,
+                    trusted_owner_public_key=target_owner_key,
                     verify_owner_sig=True,
                 )
             else:

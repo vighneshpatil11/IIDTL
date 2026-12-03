@@ -422,14 +422,16 @@ def decrypt_package_api(
     try:
         raw_priv_bytes = b64decode_str(clean_priv_key)
         priv_key = x25519_private_from_bytes(raw_priv_bytes)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Invalid X25519 private key format: {e}")
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid private-key format: expected 32-byte Base64 X25519 key.")
 
     try:
         pkg_dict = json.loads(req.package_content.strip())
+        if not isinstance(pkg_dict, dict):
+            raise ValueError("Package root must be a JSON object.")
         magic = pkg_dict.get("magic")
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Invalid package JSON content: {e}")
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid package format: malformed JSON container.")
 
     doc_id = pkg_dict.get("document_id", "DOC-UNKNOWN")
     filename = pkg_dict.get("original_filename", "document.pdf")
@@ -454,20 +456,12 @@ def decrypt_package_api(
         elif magic == "UNIFIED_SECURE_DOC_V1":
             pkg_u = UnifiedMultiRecipientPackage.deserialize(req.package_content.encode("utf-8"))
             _, owner_sign_pub = settings.get_owner_signing_keypair()
-            trusted_key = owner_sign_pub
-            if not pkg_u.verify_package_signature(owner_sign_pub) and getattr(pkg_u, "owner_public_sign_key", None):
-                try:
-                    from shared.crypto.signatures import ed25519_public_from_bytes
-                    cand_pub = ed25519_public_from_bytes(b64decode_str(pkg_u.owner_public_sign_key))
-                    if pkg_u.verify_package_signature(cand_pub):
-                        trusted_key = cand_pub
-                except Exception:
-                    pass
 
+            # Verify strictly against the independently trusted owner signing key (never trust embedded key)
             doc_bytes, wm = pkg_u.decrypt_for_recipient(
                 priv_key,
                 recipient_id=req.device_or_recipient_id,
-                trusted_owner_public_key=trusted_key,
+                trusted_owner_public_key=owner_sign_pub,
                 verify_owner_sig=True,
             )
             watermark_id = wm
@@ -493,30 +487,35 @@ def decrypt_package_api(
                 raise HTTPException(status_code=400, detail="device_or_recipient_id required for offline package")
             doc_bytes = pkg_off.decrypt_for_device(req.device_or_recipient_id, priv_key)
         else:
-            raise HTTPException(status_code=400, detail=f"Unsupported package magic: {magic}")
+            raise HTTPException(status_code=400, detail=f"Unsupported package version: {magic}")
 
     except HTTPException:
         raise
     except Exception as e:
         err_msg = str(e)
-        if (
-            "unauthorized" in err_msg.lower()
-            or "not authorized" in err_msg.lower()
-            or "tag verification" in err_msg.lower()
-            or "keyenvelopeerror" in err_msg.lower()
-        ):
+        lower_err = err_msg.lower()
+        if "missing recipient slot" in lower_err:
+            detail = "Missing recipient slot: your recipient ID is not present in this package."
+        elif "not authorized" in lower_err or "unauthorized" in lower_err or "keyenvelopeerror" in lower_err:
             detail = (
-                "Cryptographic access denied: Your private key does not correspond to any authorized recipient "
-                "slot in this package. Please verify that this document was distributed to your email address "
-                "and that your private key matches the public key enrolled with the Document Owner."
+                "Access denied — Recipient not authorized: your private key does not match any authorized "
+                "recipient slot or does not match the registered public key."
             )
-        elif "signature verification" in err_msg.lower():
+        elif "untrusted owner signature" in lower_err or "signature verification" in lower_err:
             detail = (
-                "Cryptographic verification warning: Package signature verification failed against the current "
-                "trusted Document Owner signing key. The package may have been altered or issued by a different authority."
+                "Untrusted owner signature: package signature failed verification against the trusted "
+                "Document Owner signing key."
             )
+        elif "authentication tag" in lower_err or "aes-gcm" in lower_err or "decryptionerror" in lower_err:
+            detail = "AES-GCM authentication failure: package ciphertext or tag is corrupted or tampered."
+        elif "corrupted package" in lower_err or "integrity" in lower_err:
+            detail = f"Corrupted package: {err_msg}"
+        elif "unsupported package version" in lower_err:
+            detail = err_msg
+        elif "invalid package format" in lower_err:
+            detail = err_msg
         else:
-            detail = f"Decryption failed: {err_msg}"
+            detail = f"Corrupted package or decryption error: {err_msg}"
 
         try:
             AuditService.log_event(
@@ -550,6 +549,19 @@ def decrypt_package_api(
         "file_size": len(doc_bytes),
         "file_bytes_b64": b64encode_str(doc_bytes),
         "preview_text": preview_text,
+    }
+
+
+@router.get("/owner-signing-key")
+def get_trusted_owner_signing_key(
+    current_user: User = Depends(get_current_user),
+):
+    """Return the independently trusted Ed25519 owner public signing key (Base64)."""
+    from shared.crypto.signatures import ed25519_public_to_bytes
+
+    _, owner_sign_pub = settings.get_owner_signing_keypair()
+    return {
+        "owner_public_sign_key": b64encode_str(ed25519_public_to_bytes(owner_sign_pub)),
     }
 
 

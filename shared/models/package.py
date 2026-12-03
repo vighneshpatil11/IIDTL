@@ -54,21 +54,42 @@ class OnlineRecipientPackage:
         """Deserialize package from UTF-8 JSON bytes or string."""
         if isinstance(data, bytes):
             data = data.decode("utf-8")
-        payload = json.loads(data)
-        if payload.get("magic") != "SECURE_DOC_RECIPIENT_V1":
-            raise ValueError(f"Invalid magic identifier: {payload.get('magic')}")
+        try:
+            payload = json.loads(data)
+        except Exception as e:
+            raise ValueError(f"Invalid package format: malformed JSON ({e})") from e
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid package format: root must be a JSON object")
+        magic = payload.get("magic")
+        if magic != "SECURE_DOC_RECIPIENT_V1":
+            raise ValueError(f"Unsupported package version: {magic}")
         return cls(**payload)
 
     def decrypt(self, recipient_private_key: x25519.X25519PrivateKey) -> bytes:
         """Decrypt the recipient's package using their X25519 private key."""
+        if self.magic != "SECURE_DOC_RECIPIENT_V1":
+            raise ValueError(f"Unsupported package version: {self.magic}")
+        if not self.document_id or not self.watermark_id or not self.recipient_id:
+            raise IntegrityError("Corrupted package: missing document_id, watermark_id, or recipient_id.")
+        if not isinstance(self.envelope, dict) or not self.nonce or not self.ciphertext:
+            raise IntegrityError("Corrupted package: missing envelope, nonce, or ciphertext.")
+        if self.envelope.get("recipient_id") != self.recipient_id:
+            raise AuthorizationError(
+                "Recipient not authorized: envelope recipient_id does not match package recipient_id."
+            )
+
         dek = unwrap_dek_for_recipient(
             envelope=self.envelope,
             recipient_private_key=recipient_private_key,
             document_id=self.document_id,
         )
 
-        nonce_bytes = b64decode_str(self.nonce)
-        ciphertext_bytes = b64decode_str(self.ciphertext)
+        try:
+            nonce_bytes = b64decode_str(self.nonce)
+            ciphertext_bytes = b64decode_str(self.ciphertext)
+        except Exception as e:
+            raise IntegrityError(f"Corrupted package: invalid base64 payload ({e})") from e
+
         aad = f"{self.document_id}:{self.watermark_id}".encode("utf-8")
 
         return decrypt_bytes_aes_gcm(
@@ -165,9 +186,15 @@ class UnifiedMultiRecipientPackage:
         """Deserialize package from UTF-8 JSON bytes or string."""
         if isinstance(data, bytes):
             data = data.decode("utf-8")
-        payload = json.loads(data)
-        if payload.get("magic") != "UNIFIED_SECURE_DOC_V1":
-            raise ValueError(f"Invalid magic identifier: {payload.get('magic')}")
+        try:
+            payload = json.loads(data)
+        except Exception as e:
+            raise ValueError(f"Invalid package format: malformed JSON ({e})") from e
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid package format: root must be a JSON object")
+        magic = payload.get("magic")
+        if magic != "UNIFIED_SECURE_DOC_V1":
+            raise ValueError(f"Unsupported package version: {magic}")
         return cls(**payload)
 
     def decrypt_for_recipient(
@@ -189,45 +216,55 @@ class UnifiedMultiRecipientPackage:
         Raises:
             SignatureVerificationError: If owner signature verification fails.
             AuthorizationError: If the recipient is not authorized in this package.
+            DecryptionError: If AES-GCM authentication fails on the matched slot.
         """
         if verify_owner_sig and trusted_owner_public_key is not None:
             if not self.verify_package_signature(trusted_owner_public_key):
-                raise SignatureVerificationError("Package metadata failed owner signature verification against trusted key!")
+                raise SignatureVerificationError("Untrusted owner signature: package metadata failed owner signature verification against trusted key.")
+
+        if not self.recipient_slots:
+            raise AuthorizationError("Missing recipient slot: package contains no authorized recipient slots.")
 
         # Find matching slot
         candidate_slots = self.recipient_slots
         if recipient_id:
             candidate_slots = [s for s in self.recipient_slots if s.get("recipient_id") == recipient_id]
             if not candidate_slots:
-                raise AuthorizationError(f"Recipient '{recipient_id}' is not authorized in this package.")
+                raise AuthorizationError(f"Missing recipient slot: recipient '{recipient_id}' is not authorized in this package.")
 
         for slot in candidate_slots:
-            slot_rec_id = slot.get("recipient_id")
             wm_id = slot.get("watermark_id")
             envelope = slot.get("envelope", {})
+            if not wm_id or not isinstance(envelope, dict) or not slot.get("nonce") or not slot.get("ciphertext"):
+                continue
+
             try:
-                # Attempt to unwrap DEK
                 dek = unwrap_dek_for_recipient(
                     envelope=envelope,
                     recipient_private_key=recipient_private_key,
                     document_id=self.document_id,
                 )
-                # Unwrap succeeded! Decrypt ciphertext
-                nonce_bytes = b64decode_str(slot["nonce"])
-                ciphertext_bytes = b64decode_str(slot["ciphertext"])
-                aad = f"{self.document_id}:{wm_id}".encode("utf-8")
-
-                plaintext = decrypt_bytes_aes_gcm(
-                    ciphertext=ciphertext_bytes,
-                    key=dek,
-                    nonce=nonce_bytes,
-                    associated_data=aad,
-                )
-                return plaintext, wm_id
-            except (KeyEnvelopeError, DecryptionError):
+            except KeyEnvelopeError:
+                # Private key does not match this slot; try next slot
                 continue
 
-        raise AuthorizationError("Access Denied: Your private key is not authorized to decrypt this package.")
+            # Unwrap succeeded! Any failure from here on is corruption or AES-GCM tampering, not wrong slot.
+            try:
+                nonce_bytes = b64decode_str(slot["nonce"])
+                ciphertext_bytes = b64decode_str(slot["ciphertext"])
+            except Exception as e:
+                raise IntegrityError(f"Corrupted package: invalid base64 payload in recipient slot ({e})") from e
+
+            aad = f"{self.document_id}:{wm_id}".encode("utf-8")
+            plaintext = decrypt_bytes_aes_gcm(
+                ciphertext=ciphertext_bytes,
+                key=dek,
+                nonce=nonce_bytes,
+                associated_data=aad,
+            )
+            return plaintext, wm_id
+
+        raise AuthorizationError("Recipient not authorized: your private key does not match any authorized recipient slot in this package.")
 
 
 @dataclass

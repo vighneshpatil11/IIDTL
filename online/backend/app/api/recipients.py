@@ -67,6 +67,7 @@ def list_recipients(
     """List all recipients registered by the owner, auto-syncing registered recipient users."""
     # Auto-sync registered users with role=RECIPIENT into this owner's recipient list
     reg_recipients = db.query(User).filter(User.role == "RECIPIENT").all()
+    changed = False
     for u in reg_recipients:
         existing = db.query(Recipient).filter(
             Recipient.owner_id == current_user.id,
@@ -77,12 +78,19 @@ def list_recipients(
                 id=generate_recipient_id(),
                 owner_id=current_user.id,
                 name=u.full_name,
-                email=u.email,
+                email=u.email.strip().lower(),
                 public_key=u.public_key,
                 status="ACTIVE",
             )
             db.add(rec)
-            db.commit()
+            changed = True
+        elif existing and u.public_key and existing.public_key != u.public_key:
+            # Keep owner's recipient record synchronized with the recipient's registered account key
+            existing.public_key = u.public_key
+            existing.name = u.full_name
+            changed = True
+    if changed:
+        db.commit()
 
     recs = RecipientService.get_owner_recipients(db, current_user.id)
     return [
