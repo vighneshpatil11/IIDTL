@@ -163,3 +163,53 @@ def test_access_log_insertion_retrieval_and_owner_isolation(db):
     with pytest.raises(HTTPException) as rec_exc:
         require_owner(current_user=rec_user)
     assert rec_exc.value.status_code == 403
+
+
+def test_admin_reset_endpoint_clears_data_and_blocks_non_owner(db):
+    from online.backend.app.main import admin_reset_app
+    from online.backend.app.database.models import Document, Recipient
+
+    suffix = secrets.token_hex(4)
+    owner = register_user(
+        RegisterRequest(
+            email=f"reset_owner_{suffix}@docfortress.test",
+            full_name="Reset Owner",
+            password="ResetOwnerPass!2026",
+            role="OWNER",
+        ),
+        db=db,
+    )
+    _, pub = generate_x25519_keypair()
+    pub_b64 = b64encode_str(x25519_public_to_bytes(pub))
+    rec_user = register_user(
+        RegisterRequest(
+            email=f"reset_rec_{suffix}@partner.test",
+            full_name="Reset Rec",
+            password="ResetRecPass!2026",
+            role="RECIPIENT",
+            public_key=pub_b64,
+        ),
+        db=db,
+    )
+    create_recipient(
+        CreateRecipientRequest(name="Reset Rec", email=f"reset_rec_{suffix}@partner.test", public_key=pub_b64),
+        db=db,
+        current_user=owner,
+    )
+    upload_document(
+        file=UploadFile(filename="to_reset.pdf", file=io.BytesIO(_make_pdf())),
+        db=db,
+        current_user=owner,
+    )
+
+    # Non-owner cannot call require_owner
+    with pytest.raises(HTTPException) as exc:
+        require_owner(current_user=rec_user)
+    assert exc.value.status_code == 403
+
+    # Owner calls reset
+    res = admin_reset_app(db=db, current_user=owner)
+    assert res["status"] == "reset_complete"
+    assert db.query(Document).count() == 0
+    assert db.query(Recipient).count() == 0
+    assert db.query(AccessLog).count() == 0

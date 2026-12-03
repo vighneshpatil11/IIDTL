@@ -4,13 +4,25 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.orm import Session
 
 from online.backend.app.config import settings
-from online.backend.app.database.connection import init_db, get_db_diagnostics
+from online.backend.app.database.connection import init_db, get_db_diagnostics, get_db
+from online.backend.app.database.models import (
+    User,
+    Document,
+    Recipient,
+    Distribution,
+    WatermarkRecord,
+    AccessLog,
+    Investigation,
+    UnifiedPackageRecord,
+)
+from online.backend.app.security.tokens import require_owner
 from online.backend.app.api import (
     auth,
     documents,
@@ -77,6 +89,58 @@ def health_check():
         "version": "1.0.0",
         "api_prefix": settings.API_V1_PREFIX,
         "database": diag,
+    }
+
+
+@app.post("/api/v1/system/reset")
+@app.post("/v1/system/reset")
+def admin_reset_app(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_owner),
+):
+    """Temporary admin reset: wipe all documents, recipients, distributions, audit logs,
+    investigations, unified packages, uploaded/encrypted files, and non-owner users.
+    Preserves the active Master Owner account so the admin remains signed in.
+    """
+    deleted = {}
+    for name, model in [
+        ("access_logs", AccessLog),
+        ("investigations", Investigation),
+        ("watermark_records", WatermarkRecord),
+        ("distributions", Distribution),
+        ("unified_packages", UnifiedPackageRecord),
+        ("documents", Document),
+        ("recipients", Recipient),
+    ]:
+        try:
+            deleted[name] = db.query(model).delete()
+        except Exception:
+            db.rollback()
+            deleted[name] = 0
+
+    try:
+        deleted["users"] = db.query(User).filter(User.id != current_user.id).delete()
+    except Exception:
+        db.rollback()
+        deleted["users"] = 0
+
+    db.commit()
+
+    files_removed = 0
+    for folder in (settings.UPLOAD_DIR, settings.ENCRYPTED_DIR):
+        try:
+            if folder.is_dir():
+                for f in folder.iterdir():
+                    if f.is_file():
+                        f.unlink()
+                        files_removed += 1
+        except Exception:
+            pass
+
+    return {
+        "status": "reset_complete",
+        "deleted": deleted,
+        "files_removed": files_removed,
     }
 
 

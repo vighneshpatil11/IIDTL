@@ -163,6 +163,17 @@
           </div>
         </div>
       </div>
+
+      <!-- Admin Maintenance / Temporary Reset -->
+      <div class="bg-rose-50 p-5 rounded-xl border border-rose-200 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h3 class="text-sm font-bold text-rose-900"><i class="fa-solid fa-trash-can-arrow-up mr-1.5"></i>Admin Reset (Temporary)</h3>
+          <p class="text-xs text-rose-700 mt-0.5">Delete all documents, recipients, distributions, audit logs, investigations, uploaded files, and non-owner user accounts.</p>
+        </div>
+        <button onclick="app.resetAllAppData()" class="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold rounded-lg transition shadow-sm whitespace-nowrap">
+          <i class="fa-solid fa-rotate-left mr-1"></i> Reset All App Data
+        </button>
+      </div>
     </section>
 
     <!-- VIEW: RECIPIENT INBOX (Documents Shared with Me) -->
@@ -1967,22 +1978,54 @@
         setCounter('statRecCount', '…');
         setCounter('statDistCount', '…');
         setCounter('statEventCount', '…');
-        try {
-          const [docs, recs, audits] = await Promise.all([
-            this.apiFetch('/api/v1/documents/'),
-            this.apiFetch('/api/v1/recipients/'),
-            this.apiFetch('/api/v1/audit/events'),
-          ]);
-          setCounter('statDocCount', Array.isArray(docs) ? docs.length : 0);
+
+        const [docsRes, recsRes, auditsRes] = await Promise.allSettled([
+          this.apiFetch('/api/v1/documents/'),
+          this.apiFetch('/api/v1/recipients/'),
+          this.apiFetch('/api/v1/audit/events'),
+        ]);
+
+        if (docsRes.status === 'fulfilled') {
+          setCounter('statDocCount', Array.isArray(docsRes.value) ? docsRes.value.length : 0);
+        } else {
+          setCounter('statDocCount', '!');
+          console.error('loadDashboardData documents:', docsRes.reason);
+        }
+
+        if (recsRes.status === 'fulfilled') {
+          const recs = recsRes.value;
           setCounter('statRecCount', Array.isArray(recs) ? recs.filter(r => r.status === 'ACTIVE').length : 0);
+        } else {
+          setCounter('statRecCount', '!');
+          console.error('loadDashboardData recipients:', recsRes.reason);
+        }
+
+        if (auditsRes.status === 'fulfilled') {
+          const audits = auditsRes.value;
           setCounter('statDistCount', Array.isArray(audits) ? audits.filter(a => a.event_type === 'PACKAGE_DOWNLOAD').length : 0);
           setCounter('statEventCount', Array.isArray(audits) ? audits.length : 0);
-        } catch (err) {
-          setCounter('statDocCount', '!');
-          setCounter('statRecCount', '!');
+        } else {
           setCounter('statDistCount', '!');
           setCounter('statEventCount', '!');
-          console.error('loadDashboardData:', err);
+          console.error('loadDashboardData audits:', auditsRes.reason);
+        }
+      },
+
+      async resetAllAppData() {
+        if (!confirm('WARNING: This will permanently delete ALL documents, recipients, distributions, audit logs, investigations, uploaded files, and non-owner user accounts.\n\nYour Master Owner account will stay signed in. Continue?')) {
+          return;
+        }
+        try {
+          this.showAlert('Resetting all application data...', 'info');
+          await this.apiFetch('/api/v1/system/reset', { method: 'POST' });
+          // Clear any cached recipient keys in localStorage while preserving owner auth token/user
+          Object.keys(localStorage).forEach(k => {
+            if (k.startsWith('df_recipient_privkey')) localStorage.removeItem(k);
+          });
+          await this.loadDashboardData();
+          this.showAlert('All application records, files, audits, and recipient users have been reset.', 'success');
+        } catch (err) {
+          this.showAlert('Reset failed: ' + err.message, 'error');
         }
       },
 
