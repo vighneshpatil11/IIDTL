@@ -82,17 +82,17 @@ def health_check():
 
 def get_frontend_html() -> str:
     candidates = [
-        settings.BASE_DIR / "public" / "index.html",
         settings.BASE_DIR / "online" / "frontend" / "public" / "index.html",
+        settings.BASE_DIR / "public" / "index.html",
         settings.BASE_DIR / "api" / "index.html",
-        Path(__file__).resolve().parent.parent.parent.parent / "public" / "index.html",
         Path(__file__).resolve().parent.parent.parent.parent / "online" / "frontend" / "public" / "index.html",
+        Path(__file__).resolve().parent.parent.parent.parent / "public" / "index.html",
         Path(__file__).resolve().parent.parent.parent.parent / "api" / "index.html",
-        Path.cwd() / "public" / "index.html",
         Path.cwd() / "online" / "frontend" / "public" / "index.html",
+        Path.cwd() / "public" / "index.html",
         Path.cwd() / "api" / "index.html",
-        Path("/var/task/public/index.html"),
         Path("/var/task/online/frontend/public/index.html"),
+        Path("/var/task/public/index.html"),
         Path("/var/task/api/index.html"),
     ]
     for c in candidates:

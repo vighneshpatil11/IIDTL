@@ -79,32 +79,49 @@ class Settings(BaseSettings):
         return p
 
     @property
-    def DATABASE_URL(self) -> str:
-        # Check standard and Supabase Vercel Integration variable names
-        env_db = (
-            os.getenv("DATABASE_URL")
-            or os.getenv("POSTGRES_URL")
-            or os.getenv("POSTGRES_PRISMA_URL")
-            or os.getenv("POSTGRES_URL_NON_POOLING")
-        )
-        if not env_db:
-            # Check if individual connection components were injected by integration
-            pg_user = os.getenv("POSTGRES_USER")
-            pg_pwd = os.getenv("POSTGRES_PASSWORD")
-            pg_host = os.getenv("POSTGRES_HOST")
-            pg_db = os.getenv("POSTGRES_DATABASE", "postgres")
-            if pg_user and pg_pwd and pg_host:
-                env_db = f"postgresql://{pg_user}:{pg_pwd}@{pg_host}:5432/{pg_db}?sslmode=require"
+    def DATABASE_URLS(self) -> list[str]:
+        """Return ordered candidate PostgreSQL URLs (cleaned for psycopg/libpq) or SQLite fallback."""
+        from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
 
-        if env_db and env_db.strip():
-            clean_url = env_db.strip()
-            if clean_url.startswith("postgres://"):
-                clean_url = clean_url.replace("postgres://", "postgresql://", 1)
-            # Remove Prisma-specific query flags that psycopg/libpq reject
-            if "pgbouncer=true" in clean_url:
-                clean_url = clean_url.replace("&pgbouncer=true", "").replace("?pgbouncer=true&", "?").replace("?pgbouncer=true", "")
-            return clean_url
-        return f"sqlite:///{self.STORAGE_DIR / 'online_system.db'}"
+        raw_candidates = [
+            os.getenv("DATABASE_URL"),
+            os.getenv("POSTGRES_URL_NON_POOLING"),
+            os.getenv("POSTGRES_URL"),
+            os.getenv("POSTGRES_PRISMA_URL"),
+        ]
+        # Also pick up any custom-prefixed Vercel Supabase env vars (e.g. SUPABASE_POSTGRES_URL)
+        for k, v in os.environ.items():
+            if k.endswith(("POSTGRES_URL_NON_POOLING", "POSTGRES_URL", "DATABASE_URL")) and v and v not in raw_candidates:
+                raw_candidates.append(v)
+
+        # Only keep libpq-compatible query params; strip Prisma/Supavisor flags (pgbouncer, supa, etc.)
+        allowed_params = {"sslmode", "connect_timeout", "application_name", "options", "target_session_attrs"}
+        cleaned: list[str] = []
+        for raw in raw_candidates:
+            if not raw or not raw.strip():
+                continue
+            url = raw.strip()
+            if url.startswith("postgres://"):
+                url = url.replace("postgres://", "postgresql://", 1)
+            try:
+                parsed = urlparse(url)
+                if parsed.scheme.startswith("postgresql"):
+                    qs = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k in allowed_params]
+                    if not any(k == "sslmode" for k, _ in qs):
+                        qs.append(("sslmode", "require"))
+                    url = urlunparse(parsed._replace(query=urlencode(qs)))
+            except Exception:
+                pass
+            if url not in cleaned:
+                cleaned.append(url)
+
+        if not cleaned:
+            cleaned.append(f"sqlite:///{self.STORAGE_DIR / 'online_system.db'}")
+        return cleaned
+
+    @property
+    def DATABASE_URL(self) -> str:
+        return self.DATABASE_URLS[0]
 
     def get_owner_signing_keypair(self):
         """Retrieve or initialize the persistent owner Ed25519 signing keypair."""

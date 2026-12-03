@@ -37,7 +37,8 @@ def _make_fallback_engine():
 
 def _make_engine():
     global db_diagnostics
-    db_url = settings.DATABASE_URL
+    db_urls = settings.DATABASE_URLS
+    db_url = db_urls[0]
     kwargs = {}
 
     if db_url.startswith("sqlite"):
@@ -54,41 +55,24 @@ def _make_engine():
         return eng
 
     # PostgreSQL (Supabase / Neon etc.)
-    # NullPool is the recommended pattern for serverless functions (Vercel)
-    # to avoid stale socket timeouts and exhaustion of connection pools.
     kwargs["poolclass"] = NullPool
     kwargs["pool_pre_ping"] = True
 
-    # Strip existing driver scheme to build candidate variations
-    clean_url = db_url.strip()
-    if "://" in clean_url:
-        _, rest = clean_url.split("://", 1)
-    else:
-        rest = clean_url
-
-    # Extract host for diagnostic reporting (without password)
-    try:
-        if "@" in rest:
-            host_part = rest.split("@", 1)[1].split("/", 1)[0]
-            db_diagnostics["host"] = host_part
-    except Exception:
-        pass
-
-    # Ensure sslmode=require for cloud PostgreSQL
-    rest_ssl = rest
-    if "sslmode=" not in rest_ssl:
-        sep = "&" if "?" in rest_ssl else "?"
-        rest_ssl = f"{rest_ssl}{sep}sslmode=require"
-
-    # Multi-driver candidate fallback order
-    candidates = [
-        f"postgresql+psycopg2://{rest_ssl}",
-        f"postgresql+psycopg://{rest_ssl}",
-        f"postgresql://{rest_ssl}",
-        f"postgresql+psycopg2://{rest}",
-        f"postgresql+psycopg://{rest}",
-        f"postgresql://{rest}",
-    ]
+    candidates = []
+    for raw_url in db_urls:
+        if raw_url.startswith("sqlite"):
+            continue
+        clean_url = raw_url.strip()
+        rest = clean_url.split("://", 1)[1] if "://" in clean_url else clean_url
+        try:
+            if "@" in rest:
+                db_diagnostics["host"] = rest.split("@", 1)[1].split("/", 1)[0]
+        except Exception:
+            pass
+        for drv in ("postgresql+psycopg2://", "postgresql+psycopg://", "postgresql://"):
+            cand = f"{drv}{rest}"
+            if cand not in candidates:
+                candidates.append(cand)
 
     from sqlalchemy import text
     last_err = None

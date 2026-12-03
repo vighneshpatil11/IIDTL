@@ -190,11 +190,17 @@
           <button onclick="app.copyMyPrivateKey()" class="px-3 py-1.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg font-medium transition shadow-sm">
             <i class="fa-solid fa-key mr-1 text-slate-500"></i> Copy My Private Key
           </button>
-          <button onclick="app.regenerateMyKeys()" class="px-3 py-1.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg font-medium transition shadow-sm" title="Generate new X25519 keypair">
-            <i class="fa-solid fa-arrows-rotate mr-1 text-slate-500"></i> Sync Keys
+          <button onclick="app.importMyPrivateKey()" class="px-3 py-1.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg font-medium transition shadow-sm" title="Import existing X25519 private key">
+            <i class="fa-solid fa-file-import mr-1 text-slate-500"></i> Import Key
+          </button>
+          <button onclick="app.regenerateMyKeys()" class="px-3 py-1.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg font-medium transition shadow-sm" title="Rotate X25519 keypair (old distributions may become inaccessible)">
+            <i class="fa-solid fa-arrows-rotate mr-1 text-slate-500"></i> Rotate Keys
           </button>
         </div>
       </div>
+
+      <!-- Key Status / Recovery Warning Banner -->
+      <div id="keyStatusBanner" class="hidden rounded-xl p-4 text-xs border shadow-sm"></div>
 
       <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
         <div class="overflow-x-auto">
@@ -281,10 +287,10 @@
           </div>
           <div>
             <label class="block text-xs font-semibold text-slate-700 mb-1 flex justify-between">
-              <span>X25519 Public Key (Base64)</span>
-              <button type="button" onclick="app.generateRandomX25519KeyForForm()" class="text-blue-600 hover:underline">Generate Key</button>
+              <span>Recipient X25519 Public Key (Base64)</span>
+              <span class="text-[11px] font-normal text-slate-400">From recipient's device</span>
             </label>
-            <input type="text" id="recPubKey" required class="w-full px-3 py-2 border rounded-lg text-sm font-mono text-xs" placeholder="32-byte Base64 key">
+            <input type="text" id="recPubKey" required class="w-full px-3 py-2 border rounded-lg text-sm font-mono text-xs" placeholder="Paste recipient's 32-byte Base64 public key">
           </div>
           <div class="md:col-span-3 flex justify-end">
             <button type="submit" class="px-5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-medium transition">
@@ -622,12 +628,12 @@
 
   <!-- Single-Page Application Client Logic -->
   <script>
-    // RFC 7748 compliant pure JS Curve25519 / X25519 client-side key generator
-    function generateX25519KeyPairClient() {
+    // RFC 7748 compliant Curve25519 / X25519 scalar multiplication + Web Crypto API (HKDF-SHA256, AES-256-GCM, Ed25519)
+    function x25519ScalarMult(kBytes, uBytes) {
       const P = 2n ** 255n - 19n;
       const A24 = 121665n;
       function inv(x) {
-        let base = x % P, exp = P - 2n, res = 1n;
+        let base = ((x % P) + P) % P, exp = P - 2n, res = 1n;
         while (exp > 0n) {
           if (exp & 1n) res = (res * base) % P;
           base = (base * base) % P;
@@ -635,49 +641,302 @@
         }
         return res;
       }
-      function x25519(kBytes, uBytes) {
-        const k = new Uint8Array(kBytes);
-        k[0] &= 248; k[31] &= 127; k[31] |= 64;
-        let kNum = 0n;
-        for (let i = 31; i >= 0; i--) kNum = (kNum << 8n) | BigInt(k[i]);
-        let uNum = 0n;
-        for (let i = 31; i >= 0; i--) uNum = (uNum << 8n) | BigInt(uBytes[i]);
-        uNum %= P;
-        let x1 = uNum, x2 = 1n, z2 = 0n, x3 = uNum, z3 = 1n, swap = 0n;
-        for (let t = 254; t >= 0; t--) {
-          const kt = (kNum >> BigInt(t)) & 1n;
-          swap ^= kt;
-          if (swap) { [x2, x3] = [x3, x2]; [z2, z3] = [z3, z2]; }
-          swap = kt;
-          const A = (x2 + z2) % P, AA = (A * A) % P;
-          const B = (x2 - z2 + P) % P, BB = (B * B) % P;
-          const E = (AA - BB + P) % P;
-          const C = (x3 + z3) % P, D = (x3 - z3 + P) % P;
-          const DA = (D * A) % P, CB = (C * B) % P;
-          x3 = ((DA + CB) * (DA + CB)) % P;
-          z3 = (x1 * (((DA - CB + P) % P) ** 2n % P)) % P;
-          x2 = (AA * BB) % P;
-          z2 = (E * ((AA + (A24 * E) % P) % P)) % P;
-        }
+      const k = new Uint8Array(kBytes);
+      k[0] &= 248; k[31] &= 127; k[31] |= 64;
+      let kNum = 0n;
+      for (let i = 31; i >= 0; i--) kNum = (kNum << 8n) | BigInt(k[i]);
+      let uNum = 0n;
+      for (let i = 31; i >= 0; i--) uNum = (uNum << 8n) | BigInt(uBytes[i]);
+      uNum %= P;
+      let x1 = uNum, x2 = 1n, z2 = 0n, x3 = uNum, z3 = 1n, swap = 0n;
+      for (let t = 254; t >= 0; t--) {
+        const kt = (kNum >> BigInt(t)) & 1n;
+        swap ^= kt;
         if (swap) { [x2, x3] = [x3, x2]; [z2, z3] = [z3, z2]; }
-        const resultNum = (x2 * inv(z2)) % P;
-        const resBytes = new Uint8Array(32);
-        let tmp = resultNum;
-        for (let i = 0; i < 32; i++) { resBytes[i] = Number(tmp & 0xffn); tmp >>= 8n; }
-        return resBytes;
+        swap = kt;
+        const A = (x2 + z2) % P, AA = (A * A) % P;
+        const B = (x2 - z2 + P) % P, BB = (B * B) % P;
+        const E = (AA - BB + P) % P;
+        const C = (x3 + z3) % P, D = (x3 - z3 + P) % P;
+        const DA = (D * A) % P, CB = (C * B) % P;
+        x3 = ((DA + CB) * (DA + CB)) % P;
+        z3 = (x1 * (((DA - CB + P) % P) ** 2n % P)) % P;
+        x2 = (AA * BB) % P;
+        z2 = (E * ((AA + (A24 * E) % P) % P)) % P;
       }
+      if (swap) { [x2, x3] = [x3, x2]; [z2, z3] = [z3, z2]; }
+      const resultNum = (x2 * inv(z2)) % P;
+      const resBytes = new Uint8Array(32);
+      let tmp = resultNum;
+      for (let i = 0; i < 32; i++) { resBytes[i] = Number(tmp & 0xffn); tmp >>= 8n; }
+      return resBytes;
+    }
+
+    function bytesToB64(bytes) {
+      let bin = '';
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin);
+    }
+
+    function b64ToBytes(b64) {
+      const clean = (b64 || '').trim().replace(/^["']|["']$/g, '').trim();
+      const bin = atob(clean);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+
+    function concatBytes(a, b) {
+      const out = new Uint8Array(a.length + b.length);
+      out.set(a, 0);
+      out.set(b, a.length);
+      return out;
+    }
+
+    function generateX25519KeyPairClient() {
       const priv = new Uint8Array(32);
       window.crypto.getRandomValues(priv);
       priv[0] &= 248; priv[31] &= 127; priv[31] |= 64;
       const basePoint = new Uint8Array(32);
       basePoint[0] = 9;
-      const pub = x25519(priv, basePoint);
-      function b64(bytes) {
-        let bin = '';
-        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-        return btoa(bin);
+      const pub = x25519ScalarMult(priv, basePoint);
+      return { privateKeyB64: bytesToB64(priv), publicKeyB64: bytesToB64(pub) };
+    }
+
+    function deriveX25519PublicKeyFromPrivateClient(privB64) {
+      let priv;
+      try {
+        priv = b64ToBytes(privB64);
+      } catch (e) {
+        throw new Error('Invalid private-key format: Base64 decoding failed.');
       }
-      return { privateKeyB64: b64(priv), publicKeyB64: b64(pub) };
+      if (priv.length !== 32) {
+        throw new Error(`Invalid private-key format: expected 32 bytes, got ${priv.length}.`);
+      }
+      const basePoint = new Uint8Array(32);
+      basePoint[0] = 9;
+      const pub = x25519ScalarMult(priv, basePoint);
+      return bytesToB64(pub);
+    }
+
+    function canonicalJsonBytes(value) {
+      function sortRec(v) {
+        if (Array.isArray(v)) return v.map(sortRec);
+        if (v !== null && typeof v === 'object') {
+          const sorted = {};
+          for (const k of Object.keys(v).sort()) {
+            sorted[k] = sortRec(v[k]);
+          }
+          return sorted;
+        }
+        return v;
+      }
+      const jsonStr = JSON.stringify(sortRec(value)).replace(/[\u007f-\uffff]/g, (c) =>
+        '\\u' + ('0000' + c.charCodeAt(0).toString(16)).slice(-4)
+      );
+      return new TextEncoder().encode(jsonStr);
+    }
+
+    async function unwrapDekClient(envelope, privBytes, documentId) {
+      if (!envelope || !envelope.recipient_id || !envelope.ephemeral_public_key || !envelope.wrapped_dek || !envelope.nonce) {
+        const err = new Error('Corrupted package: missing required key envelope fields.');
+        err.category = 'CORRUPTED_PACKAGE';
+        throw err;
+      }
+      const ephPubBytes = b64ToBytes(envelope.ephemeral_public_key);
+      if (ephPubBytes.length !== 32) {
+        const err = new Error('Corrupted package: invalid ephemeral public key length.');
+        err.category = 'CORRUPTED_PACKAGE';
+        throw err;
+      }
+      const wrappedDekBytes = b64ToBytes(envelope.wrapped_dek);
+      const envNonceBytes = b64ToBytes(envelope.nonce);
+
+      const basePoint = new Uint8Array(32);
+      basePoint[0] = 9;
+      const recPubBytes = x25519ScalarMult(privBytes, basePoint);
+      const sharedSecret = x25519ScalarMult(privBytes, ephPubBytes);
+
+      const ikmKey = await window.crypto.subtle.importKey('raw', sharedSecret, 'HKDF', false, ['deriveKey']);
+      const kek = await window.crypto.subtle.deriveKey(
+        {
+          name: 'HKDF',
+          hash: 'SHA-256',
+          salt: concatBytes(ephPubBytes, recPubBytes),
+          info: new TextEncoder().encode('secure-document-system:v1:kek-wrapping'),
+        },
+        ikmKey,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['decrypt']
+      );
+
+      const aad = new TextEncoder().encode(`${documentId}:${envelope.recipient_id}`);
+      try {
+        const dekBuf = await window.crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: envNonceBytes, additionalData: aad, tagLength: 128 },
+          kek,
+          wrappedDekBytes
+        );
+        return new Uint8Array(dekBuf);
+      } catch (e) {
+        const err = new Error('Recipient not authorized: private key could not unwrap this envelope.');
+        err.category = 'UNWRAP_FAILED';
+        throw err;
+      }
+    }
+
+    async function decryptAesGcmClient(ciphertextBytes, dekBytes, nonceBytes, aadBytes) {
+      const aesKey = await window.crypto.subtle.importKey(
+        'raw',
+        dekBytes,
+        { name: 'AES-GCM' },
+        false,
+        ['decrypt']
+      );
+      try {
+        const ptBuf = await window.crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: nonceBytes, additionalData: aadBytes, tagLength: 128 },
+          aesKey,
+          ciphertextBytes
+        );
+        return new Uint8Array(ptBuf);
+      } catch (e) {
+        const err = new Error('AES-GCM authentication failure: ciphertext or authentication tag is corrupted or tampered.');
+        err.category = 'AES_GCM_AUTH_FAILURE';
+        throw err;
+      }
+    }
+
+    async function verifyUnifiedPackageSignatureClient(pkg, trustedOwnerPubB64) {
+      if (!trustedOwnerPubB64) {
+        throw new Error('Untrusted owner signature: trusted owner public signing key is unavailable.');
+      }
+      if (!pkg.owner_signature) {
+        throw new Error('Untrusted owner signature: package is missing owner_signature.');
+      }
+      if (pkg.owner_public_sign_key && pkg.owner_public_sign_key !== trustedOwnerPubB64) {
+        throw new Error('Untrusted owner signature: embedded owner key does not match trusted owner key.');
+      }
+
+      const signableObj = {
+        magic: pkg.magic,
+        package_id: pkg.package_id,
+        document_id: pkg.document_id,
+        original_filename: pkg.original_filename,
+        original_sha256: pkg.original_sha256,
+        owner_id: pkg.owner_id,
+        recipient_slots: (pkg.recipient_slots || []).map(s => ({
+          recipient_id: s.recipient_id,
+          watermark_id: s.watermark_id,
+          envelope: s.envelope,
+          nonce: s.nonce,
+        })),
+        created_at: pkg.created_at,
+      };
+      const signableBytes = canonicalJsonBytes(signableObj);
+      const trustedPubBytes = b64ToBytes(trustedOwnerPubB64);
+      const sigBytes = b64ToBytes(pkg.owner_signature);
+
+      let cryptoKey;
+      try {
+        cryptoKey = await window.crypto.subtle.importKey(
+          'raw',
+          trustedPubBytes,
+          { name: 'Ed25519' },
+          false,
+          ['verify']
+        );
+      } catch (e) {
+        throw new Error('Untrusted owner signature: browser Web Crypto API does not support Ed25519 verification.');
+      }
+      const valid = await window.crypto.subtle.verify('Ed25519', cryptoKey, sigBytes, signableBytes);
+      if (!valid) {
+        throw new Error('Untrusted owner signature: Ed25519 signature verification failed.');
+      }
+    }
+
+    async function decryptPackageClientSide(pkgText, privKeyB64, expectedPubKeyB64 = null, trustedOwnerPubB64 = null) {
+      // 1. Validate private key format & match against registered public key
+      let privBytes;
+      let derivedPubB64;
+      try {
+        derivedPubB64 = deriveX25519PublicKeyFromPrivateClient(privKeyB64);
+        privBytes = b64ToBytes(privKeyB64);
+      } catch (e) {
+        throw new Error(e.message || 'Invalid private-key format.');
+      }
+      if (expectedPubKeyB64 && derivedPubB64 !== expectedPubKeyB64) {
+        throw new Error('Private key does not match registered public key for this account.');
+      }
+
+      // 2. Parse package JSON
+      let pkg;
+      try {
+        pkg = JSON.parse((pkgText || '').trim());
+      } catch (e) {
+        throw new Error('Invalid package format: file is not valid JSON.');
+      }
+      if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) {
+        throw new Error('Invalid package format: root must be a JSON object.');
+      }
+
+      const magic = pkg.magic;
+      if (magic === 'SECURE_DOC_RECIPIENT_V1') {
+        if (!pkg.document_id || !pkg.watermark_id || !pkg.recipient_id || !pkg.envelope || !pkg.nonce || !pkg.ciphertext) {
+          throw new Error('Corrupted package: missing required .enc package fields.');
+        }
+        if (pkg.envelope.recipient_id !== pkg.recipient_id) {
+          throw new Error('Recipient not authorized: envelope recipient_id does not match package recipient_id.');
+        }
+        const dek = await unwrapDekClient(pkg.envelope, privBytes, pkg.document_id);
+        const nonceBytes = b64ToBytes(pkg.nonce);
+        const ctBytes = b64ToBytes(pkg.ciphertext);
+        const aad = new TextEncoder().encode(`${pkg.document_id}:${pkg.watermark_id}`);
+        const plaintextBytes = await decryptAesGcmClient(ctBytes, dek, nonceBytes, aad);
+        return {
+          document_id: pkg.document_id,
+          filename: pkg.original_filename || 'document.pdf',
+          watermark_id: pkg.watermark_id,
+          recipient_id: pkg.recipient_id,
+          plaintextBytes,
+        };
+      }
+
+      if (magic === 'UNIFIED_SECURE_DOC_V1') {
+        await verifyUnifiedPackageSignatureClient(pkg, trustedOwnerPubB64);
+        const slots = pkg.recipient_slots || [];
+        if (!slots.length) {
+          throw new Error('Missing recipient slot: package contains no authorized recipient slots.');
+        }
+        for (const slot of slots) {
+          if (!slot || !slot.envelope || !slot.nonce || !slot.ciphertext || !slot.watermark_id) {
+            continue;
+          }
+          let dek;
+          try {
+            dek = await unwrapDekClient(slot.envelope, privBytes, pkg.document_id);
+          } catch (e) {
+            if (e.category === 'UNWRAP_FAILED') continue;
+            throw e;
+          }
+          // Matched slot! Now verify AES-GCM tag
+          const nonceBytes = b64ToBytes(slot.nonce);
+          const ctBytes = b64ToBytes(slot.ciphertext);
+          const aad = new TextEncoder().encode(`${pkg.document_id}:${slot.watermark_id}`);
+          const plaintextBytes = await decryptAesGcmClient(ctBytes, dek, nonceBytes, aad);
+          return {
+            document_id: pkg.document_id,
+            filename: pkg.original_filename || 'document.pdf',
+            watermark_id: slot.watermark_id,
+            recipient_id: slot.recipient_id,
+            plaintextBytes,
+          };
+        }
+        throw new Error('Recipient not authorized: your private key does not match any authorized recipient slot in this package.');
+      }
+
+      throw new Error(`Unsupported package version: ${magic || 'unknown'}`);
     }
 
     const app = {
@@ -835,6 +1094,117 @@
         document.getElementById('authPassword').value = 'AdminMasterPass!2026';
       },
 
+      getPrivKeyStorageKey(userId) {
+        return userId ? `df_recipient_privkey_${userId}` : null;
+      },
+
+      getStoredPrivateKey() {
+        if (!this.user || !this.user.id) return null;
+        return localStorage.getItem(this.getPrivKeyStorageKey(this.user.id));
+      },
+
+      setStoredPrivateKey(privKeyB64) {
+        if (!this.user || !this.user.id) return;
+        localStorage.setItem(this.getPrivKeyStorageKey(this.user.id), privKeyB64);
+      },
+
+      async syncAndValidateRecipientKeys() {
+        this.serverPublicKey = null;
+        this.keyMismatchError = null;
+        const banner = document.getElementById('keyStatusBanner');
+        if (banner) {
+          banner.classList.add('hidden');
+          banner.innerHTML = '';
+        }
+        if (!this.token || !this.user || (this.user.role || '').toUpperCase() !== 'RECIPIENT') {
+          return { status: 'OK' };
+        }
+
+        let serverPubKey = null;
+        try {
+          const keyResp = await this.safeFetchJson('/api/v1/auth/my-keys', {
+            headers: { 'Authorization': `Bearer ${this.token}` },
+          });
+          serverPubKey = keyResp.public_key || null;
+        } catch (e) {
+          return { status: 'SERVER_ERROR', message: e.message };
+        }
+        this.serverPublicKey = serverPubKey;
+
+        const localPriv = this.getStoredPrivateKey();
+
+        // Case 1: Both server public key and local private key exist -> verify they match
+        if (serverPubKey && localPriv) {
+          try {
+            const derivedPub = deriveX25519PublicKeyFromPrivateClient(localPriv);
+            if (derivedPub !== serverPubKey) {
+              const msg = 'Private key mismatch: your locally stored private key does not match the public key registered for this account. Decryption is blocked until you import the matching private key or rotate keys.';
+              this.keyMismatchError = msg;
+              if (banner) {
+                banner.className = 'rounded-xl p-4 text-xs border shadow-sm bg-rose-50 border-rose-200 text-rose-800';
+                banner.innerHTML = `<div class="font-bold mb-1"><i class="fa-solid fa-triangle-exclamation mr-1"></i> Key Mismatch Detected</div><p>${msg}</p>`;
+                banner.classList.remove('hidden');
+              }
+              return { status: 'MISMATCH', message: msg };
+            }
+            return { status: 'MATCH', serverPubKey };
+          } catch (e) {
+            const msg = e.message || 'Invalid local private-key format.';
+            this.keyMismatchError = msg;
+            if (banner) {
+              banner.className = 'rounded-xl p-4 text-xs border shadow-sm bg-rose-50 border-rose-200 text-rose-800';
+              banner.innerHTML = `<div class="font-bold mb-1"><i class="fa-solid fa-triangle-exclamation mr-1"></i> Invalid Local Key</div><p>${msg}</p>`;
+              banner.classList.remove('hidden');
+            }
+            return { status: 'INVALID_LOCAL_KEY', message: msg };
+          }
+        }
+
+        // Case 2: Server has a registered public key, but local private key is missing -> DO NOT silently replace!
+        if (serverPubKey && !localPriv) {
+          const msg = 'Your account already has a registered public key on the server, but no private key was found in this browser. Import your existing private key to decrypt past distributions (never silently replaced).';
+          this.keyMismatchError = msg;
+          if (banner) {
+            banner.className = 'rounded-xl p-4 text-xs border shadow-sm bg-amber-50 border-amber-200 text-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2';
+            banner.innerHTML = `<div><div class="font-bold mb-1"><i class="fa-solid fa-key mr-1"></i> Private Key Missing on This Device</div><p>${msg}</p></div><button onclick="app.importMyPrivateKey()" class="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-semibold whitespace-nowrap">Import Private Key</button>`;
+            banner.classList.remove('hidden');
+          }
+          return { status: 'MISSING_LOCAL_KEY', message: msg };
+        }
+
+        // Case 3: Neither server nor local has a key -> first-time setup is safe
+        if (!serverPubKey && !localPriv) {
+          const clientKeys = generateX25519KeyPairClient();
+          this.setStoredPrivateKey(clientKeys.privateKeyB64);
+          try {
+            await this.safeFetchJson('/api/v1/auth/register-public-key', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${this.token}` },
+              body: JSON.stringify({ public_key: clientKeys.publicKeyB64 }),
+            });
+            this.serverPublicKey = clientKeys.publicKeyB64;
+          } catch (e) {}
+          return { status: 'INITIALIZED', serverPubKey: clientKeys.publicKeyB64 };
+        }
+
+        // Case 4: Local key exists but server had no public key yet -> register derived public key
+        if (!serverPubKey && localPriv) {
+          try {
+            const derivedPub = deriveX25519PublicKeyFromPrivateClient(localPriv);
+            await this.safeFetchJson('/api/v1/auth/register-public-key', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${this.token}` },
+              body: JSON.stringify({ public_key: derivedPub }),
+            });
+            this.serverPublicKey = derivedPub;
+            return { status: 'REGISTERED', serverPubKey: derivedPub };
+          } catch (e) {
+            return { status: 'INVALID_LOCAL_KEY', message: e.message };
+          }
+        }
+        return { status: 'OK' };
+      },
+
       async handleAuthSubmit(e) {
         e.preventDefault();
         const email = document.getElementById('authEmail').value;
@@ -845,17 +1215,20 @@
             const fullName = (document.getElementById('authName').value || '').trim();
             if (!fullName) return this.showAlert('Please enter your full name.', 'error');
             const role = document.getElementById('authRole').value;
+            let clientKeys = null;
             let clientPubKey = null;
             if (role === 'RECIPIENT') {
-              const clientKeys = generateX25519KeyPairClient();
-              localStorage.setItem('df_recipient_privkey', clientKeys.privateKeyB64);
+              clientKeys = generateX25519KeyPairClient();
               clientPubKey = clientKeys.publicKeyB64;
             }
-            await this.safeFetchJson('/api/v1/auth/register', {
+            const regUser = await this.safeFetchJson('/api/v1/auth/register', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ email, full_name: fullName, password, role, public_key: clientPubKey }),
             });
+            if (role === 'RECIPIENT' && clientKeys && regUser && regUser.id) {
+              localStorage.setItem(this.getPrivKeyStorageKey(regUser.id), clientKeys.privateKeyB64);
+            }
             this.showAlert('Registration successful! Logging you in...', 'success');
             await this.performLogin(email, password);
           } else {
@@ -881,18 +1254,7 @@
         localStorage.setItem('df_token', this.token);
         localStorage.setItem('df_user', JSON.stringify(this.user));
 
-        // If recipient has no local private key yet, generate one client-side and register public key
-        if (this.user.role === 'RECIPIENT' && !localStorage.getItem('df_recipient_privkey')) {
-          const clientKeys = generateX25519KeyPairClient();
-          localStorage.setItem('df_recipient_privkey', clientKeys.privateKeyB64);
-          try {
-            await this.safeFetchJson('/api/v1/auth/register-public-key', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${this.token}` },
-              body: JSON.stringify({ public_key: clientKeys.publicKeyB64 }),
-            });
-          } catch(e) {}
-        }
+        await this.syncAndValidateRecipientKeys();
 
         this.renderAuthenticatedUI();
         const isOwner = (this.user.role || '').toUpperCase() === 'OWNER';
@@ -903,8 +1265,22 @@
       logout(reason) {
         this.token = null;
         this.user = null;
+        this.serverPublicKey = null;
+        this.keyMismatchError = null;
+        this.inboxDocs = [];
         localStorage.removeItem('df_token');
         localStorage.removeItem('df_user');
+        const privInput = document.getElementById('clientPrivKeyInput');
+        if (privInput) privInput.value = '';
+        const badgeLoaded = document.getElementById('privKeyLoadedBadge');
+        if (badgeLoaded) badgeLoaded.classList.add('hidden');
+        const viewer = document.getElementById('decryptedViewerContainer');
+        if (viewer) viewer.classList.add('hidden');
+        const banner = document.getElementById('keyStatusBanner');
+        if (banner) {
+          banner.classList.add('hidden');
+          banner.innerHTML = '';
+        }
         document.getElementById('navBar').classList.add('hidden');
         document.getElementById('userBadge').classList.add('hidden');
         document.getElementById('logoutBtn').classList.add('hidden');
@@ -923,18 +1299,23 @@
         const refreshBtn = document.getElementById('tab-refresh');
         if (refreshBtn) refreshBtn.classList.remove('hidden');
 
-        // Load private key from localStorage (server NEVER stores or returns private keys)
+        // Load account-specific private key from localStorage (server NEVER stores or returns private keys)
+        const storedPriv = this.getStoredPrivateKey() || '';
         const privInput = document.getElementById('clientPrivKeyInput');
-        if (privInput && !privInput.value) {
-          privInput.value = localStorage.getItem('df_recipient_privkey') || '';
+        if (privInput) {
+          privInput.value = storedPriv;
         }
         const badgeLoaded = document.getElementById('privKeyLoadedBadge');
         if (badgeLoaded) {
-          badgeLoaded.classList.toggle('hidden', !localStorage.getItem('df_recipient_privkey'));
+          badgeLoaded.classList.toggle('hidden', !storedPriv);
         }
         const inboxEmail = document.getElementById('inboxUserEmail');
         if (inboxEmail && this.user) {
           inboxEmail.innerText = this.user.email;
+        }
+
+        if ((this.user.role || '').toUpperCase() === 'RECIPIENT' && this.serverPublicKey === undefined) {
+          this.syncAndValidateRecipientKeys();
         }
 
         const isOwner = (this.user.role || '').toUpperCase() === 'OWNER';
@@ -1332,20 +1713,43 @@
       },
 
       async copyMyPrivateKey() {
-        let key = localStorage.getItem('df_recipient_privkey');
+        let key = this.getStoredPrivateKey();
         if (key) {
           navigator.clipboard.writeText(key);
-          this.showAlert('Your client X25519 Private Key copied to clipboard! (Stored locally, never shared with server)', 'success');
+          this.showAlert('Your client X25519 Private Key copied to clipboard! (Stored locally per account, never shared with server)', 'success');
         } else {
-          this.showAlert('No private key found in this local browser session. Click "Generate Keys Locally" below.', 'error');
+          this.showAlert('No private key found for this account in this browser. Use "Import Key" to recover your existing key.', 'error');
         }
       },
 
+      async importMyPrivateKey() {
+        if (!this.user) return;
+        const pasted = prompt('Paste your X25519 Private Key (Base64) for ' + this.user.email + ':');
+        if (!pasted) return;
+        const clean = pasted.trim().replace(/^["']|["']$/g, '').trim();
+        let derivedPub;
+        try {
+          derivedPub = deriveX25519PublicKeyFromPrivateClient(clean);
+        } catch (err) {
+          return this.showAlert(err.message, 'error');
+        }
+        if (this.serverPublicKey && derivedPub !== this.serverPublicKey) {
+          return this.showAlert('Private key does not match the registered public key for this account. Key was NOT saved.', 'error');
+        }
+        this.setStoredPrivateKey(clean);
+        const inputEl = document.getElementById('clientPrivKeyInput');
+        if (inputEl) inputEl.value = clean;
+        const badgeLoaded = document.getElementById('privKeyLoadedBadge');
+        if (badgeLoaded) badgeLoaded.classList.remove('hidden');
+        await this.syncAndValidateRecipientKeys();
+        this.showAlert('Private key imported and verified against your account!', 'success');
+      },
+
       async regenerateMyKeys() {
-        if (!confirm('Generating a new cryptographic keypair locally will update your registered public key on the server. Your new private key will remain exclusively on this device. Continue?')) return;
+        if (!confirm('WARNING: Rotating your keypair will update your registered public key on the server.\n\nAny OLD distributions encrypted with your previous public key will become INACCESSIBLE unless you have a backup of your old private key.\n\nAre you sure you want to continue?')) return;
         try {
           const clientKeys = generateX25519KeyPairClient();
-          localStorage.setItem('df_recipient_privkey', clientKeys.privateKeyB64);
+          this.setStoredPrivateKey(clientKeys.privateKeyB64);
 
           await this.safeFetchJson('/api/v1/auth/register-public-key', {
             method: 'POST',
@@ -1356,11 +1760,14 @@
             body: JSON.stringify({ public_key: clientKeys.publicKeyB64 }),
           });
 
+          this.serverPublicKey = clientKeys.publicKeyB64;
+          this.keyMismatchError = null;
           const inputEl = document.getElementById('clientPrivKeyInput');
           if (inputEl) inputEl.value = clientKeys.privateKeyB64;
           const badgeLoaded = document.getElementById('privKeyLoadedBadge');
           if (badgeLoaded) badgeLoaded.classList.remove('hidden');
-          this.showAlert('New cryptographic keypair generated locally! Public key registered with server.', 'success');
+          await this.syncAndValidateRecipientKeys();
+          this.showAlert('New cryptographic keypair generated locally! Public key registered with server. Old distributions require your previous key.', 'success');
         } catch(err) {
           this.showAlert(err.message, 'error');
         }
@@ -1370,13 +1777,25 @@
         const item = (this.inboxDocs || []).find(d => d.distribution_id === distId);
         if (!item) return;
 
-        let privKey = localStorage.getItem('df_recipient_privkey') || (document.getElementById('clientPrivKeyInput') ? document.getElementById('clientPrivKeyInput').value.trim() : '');
+        if (this.keyMismatchError) {
+          return this.showAlert(this.keyMismatchError, 'error');
+        }
+
+        let privKey = this.getStoredPrivateKey() || (document.getElementById('clientPrivKeyInput') ? document.getElementById('clientPrivKeyInput').value.trim() : '');
 
         if (!privKey) {
-          privKey = prompt("Please enter your recipient X25519 private key (Base64) to decrypt this document:");
+          privKey = prompt('No local private key found for this account. Paste your X25519 private key (Base64) to decrypt:');
           if (!privKey) return;
-          privKey = privKey.trim();
-          localStorage.setItem('df_recipient_privkey', privKey);
+          privKey = privKey.trim().replace(/^["']|["']$/g, '').trim();
+          try {
+            const derivedPub = deriveX25519PublicKeyFromPrivateClient(privKey);
+            if (this.serverPublicKey && derivedPub !== this.serverPublicKey) {
+              return this.showAlert('Private key does not match the registered public key for this account.', 'error');
+            }
+            this.setStoredPrivateKey(privKey);
+          } catch (e) {
+            return this.showAlert(e.message, 'error');
+          }
         }
 
         const inputEl = document.getElementById('clientPrivKeyInput');
@@ -1398,7 +1817,7 @@
           }
 
           if (pkgText) {
-            await this.executeDecryption(pkgText, privKey.trim());
+            await this.executeDecryption(pkgText, privKey.trim(), item.distribution_id);
           } else {
             this.showAlert('Please choose your received .enc or .secure file below to decrypt.', 'info');
           }
@@ -1420,19 +1839,33 @@
         await this.executeDecryption(text, privKey);
       },
 
-      async executeDecryption(pkgText, privKey) {
+      async executeDecryption(pkgText, privKey, distributionId = null) {
         try {
-          this.showAlert('Verifying cryptographic envelope and decrypting...', 'info');
-          const headers = { 'Content-Type': 'application/json' };
-          if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
-          const data = await this.safeFetchJson('/api/v1/distributions/decrypt-package', {
-            method: 'POST',
-            headers: headers,
-            body: JSON.stringify({
-              package_content: pkgText,
-              private_key: privKey,
-            }),
-          });
+          this.showAlert('Verifying cryptographic envelope and decrypting locally in your browser...', 'info');
+
+          // Fetch independently trusted owner public signing key if unified .secure package
+          let trustedOwnerPubB64 = null;
+          try {
+            const parsedPreview = JSON.parse((pkgText || '').trim());
+            if (parsedPreview && parsedPreview.magic === 'UNIFIED_SECURE_DOC_V1') {
+              const keyHeaders = {};
+              if (this.token) keyHeaders['Authorization'] = `Bearer ${this.token}`;
+              const ownerKeyRes = await this.safeFetchJson('/api/v1/distributions/owner-signing-key', {
+                headers: keyHeaders,
+              });
+              trustedOwnerPubB64 = ownerKeyRes.owner_public_sign_key || null;
+            }
+          } catch (e) {
+            // Let decryptPackageClientSide classify JSON or signature errors
+          }
+
+          const expectedPubKey = (this.user && (this.user.role || '').toUpperCase() === 'RECIPIENT') ? this.serverPublicKey : null;
+          const result = await decryptPackageClientSide(pkgText, privKey, expectedPubKey, trustedOwnerPubB64);
+
+          const byteArray = result.plaintextBytes;
+          const origName = result.filename || 'document.pdf';
+          const isPdf = origName.toLowerCase().endsWith('.pdf');
+          const mimeType = isPdf ? 'application/pdf' : 'text/plain';
 
           const container = document.getElementById('decryptedViewerContainer');
           const preview = document.getElementById('decryptedContentPreview');
@@ -1446,40 +1879,46 @@
 
           container.classList.remove('hidden');
 
-          // Reconstruct binary Blob safely from base64 (removes whitespace/newlines)
-          const cleanB64 = (data.file_bytes_b64 || '').replace(/[^A-Za-z0-9+/=]/g, '');
-          const byteChars = atob(cleanB64);
-          const byteArray = new Uint8Array(byteChars.length);
-          for (let i = 0; i < byteChars.length; i++) {
-            byteArray[i] = byteChars.charCodeAt(i);
-          }
-          const mimeType = (data.filename || '').toLowerCase().endsWith('.pdf') ? 'application/pdf' : (data.content_type || 'application/octet-stream');
           const blob = new Blob([byteArray], { type: mimeType });
           const blobUrl = URL.createObjectURL(blob);
 
-          const origName = data.filename || 'document.pdf';
           const dlFilename = origName.startsWith('decrypted_') ? origName : `decrypted_${origName}`;
           btnDownload.href = blobUrl;
           btnDownload.download = dlFilename;
           lblDownload.innerText = `Download (${dlFilename})`;
-          lblSize.innerText = `${(data.file_size / 1024).toFixed(1)} KB | Watermark: ${data.watermark_id || 'Embedded'}`;
+          lblSize.innerText = `${(byteArray.length / 1024).toFixed(1)} KB | Watermark: ${result.watermark_id || 'Embedded'}`;
 
           btnView.href = blobUrl;
 
-          meta.innerText = `Document: ${data.document_id} (${origName}) | Watermark: ${data.watermark_id || 'Embedded'}`;
+          meta.innerText = `Document: ${result.document_id} (${origName}) | Watermark: ${result.watermark_id || 'Embedded'}`;
 
-          // OPTION C: Visual In-Browser Preview
-          if (data.content_type === 'application/pdf') {
+          if (isPdf) {
             pdfIframe.src = blobUrl;
             pdfContainer.classList.remove('hidden');
             preview.classList.add('hidden');
           } else {
             pdfContainer.classList.add('hidden');
             preview.classList.remove('hidden');
-            preview.innerText = `[SUCCESSFULLY DECRYPTED & WATERMARKED]\nDocument ID: ${data.document_id}\nFilename: ${origName}\nWatermark ID: ${data.watermark_id || 'N/A'}\nRecipient ID: ${data.recipient_id || 'N/A'}\nFile Size: ${data.file_size} bytes\n\n=== PLAINTEXT CONTENT ===\n${data.preview_text || ''}`;
+            const previewText = new TextDecoder('utf-8', { fatal: false }).decode(byteArray.slice(0, 1000));
+            preview.innerText = `[SUCCESSFULLY DECRYPTED CLIENT-SIDE & WATERMARKED]\nDocument ID: ${result.document_id}\nFilename: ${origName}\nWatermark ID: ${result.watermark_id || 'N/A'}\nRecipient ID: ${result.recipient_id || 'N/A'}\nFile Size: ${byteArray.length} bytes\n\n=== PLAINTEXT CONTENT ===\n${previewText}`;
           }
 
-          // OPTION C: Automatic Download Trigger
+          // Log access event to audit trail (private key is NEVER transmitted)
+          if (distributionId && this.token) {
+            try {
+              await fetch('/api/v1/distributions/log-access', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${this.token}` },
+                body: JSON.stringify({
+                  distribution_id: distributionId,
+                  event_type: 'DECRYPT_SUCCESS',
+                  result: 'SUCCESS',
+                  details: 'Client-side Web Crypto decryption',
+                }),
+              });
+            } catch (e) {}
+          }
+
           const dlTrigger = document.createElement('a');
           dlTrigger.href = blobUrl;
           dlTrigger.download = dlFilename;
@@ -1487,7 +1926,7 @@
           dlTrigger.click();
           document.body.removeChild(dlTrigger);
 
-          this.showAlert(`Decrypted successfully! Rendered in viewer and downloaded ${dlFilename}.`, 'success');
+          this.showAlert(`Decrypted locally in browser! Rendered in viewer and downloaded ${dlFilename}.`, 'success');
         } catch (err) {
           this.showAlert('Decryption failed: ' + err.message, 'error');
         }
@@ -1544,16 +1983,6 @@
           setCounter('statDistCount', '!');
           setCounter('statEventCount', '!');
           console.error('loadDashboardData:', err);
-        }
-      },
-
-      generateRandomX25519KeyForForm() {
-        try {
-          const keys = generateX25519KeyPairClient();
-          document.getElementById('recPubKey').value = keys.publicKeyB64;
-          prompt("Generated client-side X25519 Key Pair! PLEASE SAVE THIS PRIVATE KEY TO GIVE TO THE RECIPIENT:", keys.privateKeyB64);
-        } catch (err) {
-          this.showAlert('Key generation failed: ' + err.message, 'error');
         }
       },
 
