@@ -1,6 +1,6 @@
 """Audit history API endpoints."""
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from typing import List, Optional
 
@@ -18,8 +18,13 @@ def list_access_events(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_owner),
 ):
-    """List document access and decryption logs."""
-    logs = AuditService.get_document_logs(db, document_id)
+    """List document access and decryption logs strictly scoped to the authenticated owner."""
+    if document_id:
+        doc = db.query(Document).filter(Document.id == document_id).first()
+        if doc and doc.owner_id != current_user.id:
+            raise HTTPException(status_code=403, detail="Not authorized to access logs for this document")
+
+    logs = AuditService.get_document_logs(db, document_id=document_id, owner_id=current_user.id)
     results = []
     for log in logs:
         rec = db.query(Recipient).filter(Recipient.id == log.recipient_id).first() if log.recipient_id else None

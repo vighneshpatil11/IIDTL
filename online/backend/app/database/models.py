@@ -102,13 +102,14 @@ class AccessLog(Base):
     __tablename__ = "access_logs"
 
     id = Column(String(64), primary_key=True)  # EVT-XXXXXXXX
+    owner_id = Column(String(64), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     document_id = Column(String(64), nullable=True, index=True)
     recipient_id = Column(String(64), nullable=True, index=True)
     event_type = Column(String(64), nullable=False)  # DOWNLOAD, DECRYPT_SUCCESS, DECRYPT_DENIED
     ip_address = Column(String(64), nullable=True)
     user_agent = Column(String(255), nullable=True)
     result = Column(String(32), nullable=False)  # SUCCESS, DENIED, ERROR
-    timestamp = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    timestamp = Column(DateTime, default=lambda: datetime.now(timezone.utc), index=True)
 
 
 class Investigation(Base):

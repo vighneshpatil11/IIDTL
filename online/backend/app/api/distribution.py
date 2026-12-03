@@ -574,6 +574,7 @@ def log_recipient_access(
     dist = db.query(Distribution).filter(Distribution.id == req.distribution_id).first()
     doc_id = dist.document_id if dist else "UNKNOWN_DOC"
     rec_id = dist.recipient_id if dist else None
+    owner_id = dist.document.owner_id if (dist and dist.document) else None
 
     log = AuditService.log_event(
         db=db,
@@ -582,5 +583,6 @@ def log_recipient_access(
         event_type=req.event_type,
         result=req.result,
         user_agent=req.details,
+        owner_id=owner_id,
     )
-    return {"status": "logged", "event_id": log.id}
+    return {"status": "logged", "event_id": log.id if log else None}

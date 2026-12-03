@@ -154,9 +154,12 @@ def init_db() -> None:
             for stmt in [
                 "ALTER TABLE documents ADD COLUMN file_content_b64 TEXT",
                 "ALTER TABLE distributions ADD COLUMN package_content_b64 TEXT",
+                "ALTER TABLE access_logs ADD COLUMN owner_id VARCHAR(64)",
                 "ALTER TABLE access_logs DROP CONSTRAINT IF EXISTS access_logs_document_id_fkey",
                 "ALTER TABLE access_logs DROP CONSTRAINT IF EXISTS access_logs_recipient_id_fkey",
                 "ALTER TABLE access_logs ALTER COLUMN document_id DROP NOT NULL",
+                "CREATE INDEX IF NOT EXISTS ix_access_logs_owner_id ON access_logs (owner_id)",
+                "CREATE INDEX IF NOT EXISTS ix_access_logs_timestamp ON access_logs (timestamp)",
             ]:
                 try:
                     conn.execute(text(stmt))
